@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FAQ Accordion Extractor</title><link rel="stylesheet" href="popup.css"></head>
+<body><main>
+<h1>FAQ Accordion Extractor <small>v3.6.2</small></h1>
+<p class="hint">Extracts FAQ accordions from supported web pages and exports the results as CSV.</p>
+<label class="option"><input type="checkbox" id="crawlSitemaps" checked> <span><strong>Auto-discover pages using XML sitemaps</strong><small>Starts with the first URL and visits same-domain pages found in its sitemap.</small></span></label>
+<label class="limit">Maximum pages <select id="maxPages"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option></select></label>
+<textarea id="urls" placeholder="https://example.com/page-1&#10;https://example.com/page-2"></textarea>
+<div class="actions"><button id="extract">Extract FAQs</button><button id="clear" class="secondary">Clear</button></div>
+<div id="status" role="status">Ready</div><div id="results"></div>
+<button id="download" class="download" disabled>Download CSV</button>
+<p class="footnote">Pages are processed sequentially. Keep Chrome open until extraction finishes.</p>
+</main><script src="popup.js"></script></body></html>
