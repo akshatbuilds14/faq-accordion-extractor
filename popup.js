@@ -1,16 +1,59 @@
 const $ = id => document.getElementById(id);
 
-chrome.storage.local.get(['statusText', 'rows', 'isProcessing'], (data) => {
-  if (data.statusText) $('status').textContent = data.statusText;
+// The background worker refreshes `processingHeartbeatAt` every 20s while a
+// crawl runs. If it is killed mid-crawl (MV3 service workers can be), the
+// heartbeat stops but `isProcessing: true` stays in storage — treat that as
+// stale and recover instead of leaving Extract/Clear disabled forever. A
+// missing heartbeat is also stale: it can only come from a crawl started by
+// an older version, since starting a crawl now writes one immediately.
+const STALE_AFTER_MS = 90000;
+
+function setRunning(running) {
+  $('extract').disabled = running;
+  $('clear').disabled = running;
+  $('cancel').hidden = !running;
+  if (running) $('cancel').disabled = false;
+}
+
+function isStale(data) {
+  return Boolean(data.isProcessing) &&
+    (!data.processingHeartbeatAt || Date.now() - data.processingHeartbeatAt > STALE_AFTER_MS);
+}
+
+function recoverStaleState(rows) {
+  const kept = rows && rows.length ? ` ${rows.length} FAQ(s) captured before it stopped are kept below.` : '';
+  const statusText = `Previous extraction stopped unexpectedly, so the controls have been reset.${kept}`;
+  $('status').textContent = statusText;
+  setRunning(false);
+  $('download').disabled = !(rows && rows.length);
+  chrome.storage.local.set({
+    statusText,
+    isProcessing: false,
+    cancelRequested: false,
+    processingHeartbeatAt: null
+  });
+}
+
+chrome.storage.local.get(['statusText', 'rows', 'isProcessing', 'processingHeartbeatAt'], (data) => {
   if (data.rows && data.rows.length) {
     renderRows(data.rows);
     $('download').disabled = false;
   }
-  if (data.isProcessing) {
-    $('extract').disabled = true;
-    $('clear').disabled = true;
+  if (isStale(data)) {
+    recoverStaleState(data.rows);
+    return;
   }
+  if (data.statusText) $('status').textContent = data.statusText;
+  setRunning(Boolean(data.isProcessing));
 });
+
+// If the worker dies while the popup is open, no storage change fires —
+// poll for a stale heartbeat so the popup recovers on its own.
+setInterval(() => {
+  chrome.storage.local.get(['rows', 'isProcessing', 'processingHeartbeatAt'], (data) => {
+    if (isStale(data)) recoverStaleState(data.rows);
+  });
+}, 15000);
 
 chrome.storage.onChanged.addListener((changes) => {
   if (changes.statusText) $('status').textContent = changes.statusText.newValue;
@@ -19,9 +62,7 @@ chrome.storage.onChanged.addListener((changes) => {
     $('download').disabled = changes.rows.newValue.length === 0;
   }
   if (changes.isProcessing) {
-    const running = Boolean(changes.isProcessing.newValue);
-    $('extract').disabled = running;
-    $('clear').disabled = running;
+    setRunning(Boolean(changes.isProcessing.newValue));
   }
 });
 
@@ -45,30 +86,49 @@ $('extract').addEventListener('click', () => {
     return;
   }
 
-  $('extract').disabled = true;
-  $('clear').disabled = true;
+  setRunning(true);
   $('download').disabled = true;
   $('results').innerHTML = '';
   $('status').textContent = 'Starting background processing…';
 
-  chrome.storage.local.set({ statusText: 'Starting queue…', rows: [], isProcessing: true });
+  chrome.storage.local.set({
+    statusText: 'Starting queue…',
+    rows: [],
+    isProcessing: true,
+    cancelRequested: false,
+    processingStartedAt: Date.now(),
+    processingHeartbeatAt: Date.now()
+  });
   chrome.runtime.sendMessage({ action: 'START_EXTRACTION', urls, crawlSitemaps: $('crawlSitemaps').checked, maxPages: Number($('maxPages').value) }, () => {
     if (chrome.runtime.lastError) {
       $('status').textContent = `Could not start extraction: ${chrome.runtime.lastError.message}`;
-      $('extract').disabled = false;
-      $('clear').disabled = false;
-      chrome.storage.local.set({ isProcessing: false });
+      setRunning(false);
+      chrome.storage.local.set({ isProcessing: false, cancelRequested: false, processingHeartbeatAt: null });
     }
+  });
+});
+
+$('cancel').addEventListener('click', () => {
+  // If the worker already died, there is nothing to cancel — just recover.
+  chrome.storage.local.get(['rows', 'isProcessing', 'processingHeartbeatAt'], (data) => {
+    if (!data.isProcessing) { setRunning(false); return; }
+    if (isStale(data)) { recoverStaleState(data.rows); return; }
+    $('cancel').disabled = true;
+    $('status').textContent = 'Cancelling after the current page…';
+    chrome.runtime.sendMessage({ action: 'CANCEL_EXTRACTION' }, () => {
+      if (chrome.runtime.lastError) recoverStaleState(data.rows);
+    });
   });
 });
 
 $('clear').addEventListener('click', () => {
   if ($('clear').disabled) return;
-  $('urls').value = ''; 
-  $('results').innerHTML = ''; 
+  $('urls').value = '';
+  $('results').innerHTML = '';
   $('status').textContent = 'Ready';
   $('download').disabled = true;
-  chrome.storage.local.set({ statusText: 'Ready', rows: [], isProcessing: false });
+  setRunning(false);
+  chrome.storage.local.set({ statusText: 'Ready', rows: [], isProcessing: false, cancelRequested: false, processingHeartbeatAt: null });
 });
 
 $('download').addEventListener('click', () => {
