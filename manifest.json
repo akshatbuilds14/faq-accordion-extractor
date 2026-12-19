@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FAQ Accordion Extractor",
-  "version": "3.6.2",
+  "version": "3.6.3",
   "description": "Discover pages through XML sitemaps, extract FAQ accordions, and export results as CSV.",
   "permissions": [
     "tabs",
