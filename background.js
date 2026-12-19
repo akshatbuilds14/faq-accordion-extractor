@@ -1,111 +1,179 @@
 let isProcessing = false;
+let cancelRequested = false;
+let heartbeatTimer = null;
+
+// While a crawl runs, refresh a heartbeat in storage. If the MV3 service
+// worker is killed mid-crawl the heartbeat stops, so the popup can tell a
+// live crawl from a stale `isProcessing: true` left behind in storage and
+// recover instead of staying disabled forever.
+const HEARTBEAT_INTERVAL_MS = 20000;
 
 chrome.runtime.onMessage.addListener((message) => {
   if (message?.action === 'START_EXTRACTION') {
     if (!Array.isArray(message.urls) || message.urls.length === 0) return;
     if (!isProcessing) runExtractionQueue(message.urls, Boolean(message.crawlSitemaps), Number(message.maxPages) || 50);
   }
+  if (message?.action === 'CANCEL_EXTRACTION' && isProcessing) {
+    cancelRequested = true;
+    chrome.storage.local.set({ cancelRequested: true, statusText: 'Cancelling after the current page…' });
+  }
 });
+
+function startHeartbeat() {
+  stopHeartbeat();
+  heartbeatTimer = setInterval(() => {
+    if (isProcessing) chrome.storage.local.set({ processingHeartbeatAt: Date.now() });
+  }, HEARTBEAT_INTERVAL_MS);
+}
+
+function stopHeartbeat() {
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  heartbeatTimer = null;
+}
 
 async function runExtractionQueue(inputUrls, crawlSitemaps = false, maxPages = 50) {
   isProcessing = true;
+  cancelRequested = false;
   let allRows = [];
   let pagesWithFaqs = 0;
   let pagesSkipped = 0;
   let pagesFailed = 0;
+  let pagesVisited = 0;
+  let duplicatesSkipped = 0;
+  let cancelled = false;
+  // Dedupe across the whole run, not just within a page: the same FAQ block
+  // repeated in a site-wide template should appear once in the CSV.
+  const seenFaqKeys = new Set();
+  const faqKey = f => [f.question, f.answer]
+    .map(v => String(v || '').replace(/\s+/g, ' ').trim().toLowerCase())
+    .join('\n');
   let urls = [...new Set(inputUrls)];
 
-  if (crawlSitemaps) {
-    try {
-      updateState('Discovering pages from sitemap…', allRows, isProcessing);
-      const discovered = await discoverSitemapUrls(urls[0], maxPages);
-      urls = [...new Set([...urls, ...discovered])].slice(0, maxPages);
-      updateState(`Sitemap discovery found ${urls.length} page(s). Starting extraction…`, allRows, isProcessing);
-    } catch (error) {
-      updateState(`Sitemap discovery unavailable (${error.message}). Continuing with entered URL(s)…`, allRows, isProcessing);
-      await sleep(900);
-      urls = urls.slice(0, maxPages);
-    }
-  }
+  chrome.storage.local.set({
+    cancelRequested: false,
+    processingStartedAt: Date.now(),
+    processingHeartbeatAt: Date.now()
+  });
+  startHeartbeat();
 
-  for (let i = 0; i < urls.length; i++) {
-    let tab;
-    try {
-      updateState(`Opening page ${i + 1} of ${urls.length}…`, allRows, isProcessing);
-
-      const u = new URL(urls[i]);
-      if (!/^https?:$/.test(u.protocol)) throw new Error('Not an http(s) URL');
-
-      // Active tab so scrolling / lazy-loaded content behaves like a real visit
-      tab = await chrome.tabs.create({ url: u.href, active: false });
-      await waitForTab(tab.id, 30000);
-      await sleep(1200);
-
-      // Chrome can finish navigation on its own internal error page (for
-      // example, when a URL is blocked, unavailable, or has a certificate
-      // problem). Never inject content scripts into chrome-error:// pages.
-      const loadedTab = await chrome.tabs.get(tab.id);
-      if (!loadedTab?.url || loadedTab.url.startsWith('chrome-error://')) {
-        pagesFailed++;
-        updateState(`Page ${i + 1} of ${urls.length}: Chrome could not load this page — skipped`, allRows, isProcessing);
-        continue;
+  try {
+    if (crawlSitemaps) {
+      try {
+        updateState('Discovering pages from sitemap…', allRows, isProcessing);
+        const discovered = await discoverSitemapUrls(urls[0], maxPages);
+        urls = [...new Set([...urls, ...discovered])].slice(0, maxPages);
+        updateState(`Sitemap discovery found ${urls.length} page(s). Starting extraction…`, allRows, isProcessing);
+      } catch (error) {
+        updateState(`Sitemap discovery unavailable (${error.message}). Continuing with entered URL(s)…`, allRows, isProcessing);
+        await sleep(900);
+        urls = urls.slice(0, maxPages);
       }
+    }
 
-      updateState(`Page ${i + 1} of ${urls.length}: looking for FAQ section…`, allRows, isProcessing);
+    for (let i = 0; i < urls.length; i++) {
+      if (cancelRequested) { cancelled = true; break; }
+      pagesVisited = i + 1;
+      let tab;
+      try {
+        updateState(`Opening page ${i + 1} of ${urls.length}…`, allRows, isProcessing);
 
-      const result = await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        func: extractFaqSection
-      });
+        const u = new URL(urls[i]);
+        if (!/^https?:$/.test(u.protocol)) throw new Error('Not an http(s) URL');
 
-      const data = result?.[0]?.result || { faqs: [], finalUrl: u.href };
+        // Active tab so scrolling / lazy-loaded content behaves like a real visit
+        tab = await chrome.tabs.create({ url: u.href, active: false });
+        await waitForTab(tab.id, 30000);
+        await sleep(1200);
 
-      if (!data.faqs.length) {
-        pagesSkipped++;
-        updateState(`Page ${i + 1} of ${urls.length}: no FAQ section — skipped`, allRows, isProcessing);
-      } else {
-        pagesWithFaqs++;
-        data.faqs.forEach(f => {
-          allRows.push({
-            no: allRows.length + 1,
-            url: data.finalUrl || u.href,
-            question: f.question,
-            answer: f.answer,
-            source: f.source
-          });
+        if (cancelRequested) { cancelled = true; break; }
+
+        // Chrome can finish navigation on its own internal error page (for
+        // example, when a URL is blocked, unavailable, or has a certificate
+        // problem). Never inject content scripts into chrome-error:// pages.
+        const loadedTab = await chrome.tabs.get(tab.id);
+        if (!loadedTab?.url || loadedTab.url.startsWith('chrome-error://')) {
+          pagesFailed++;
+          updateState(`Page ${i + 1} of ${urls.length}: Chrome could not load this page — skipped`, allRows, isProcessing);
+          continue;
+        }
+
+        updateState(`Page ${i + 1} of ${urls.length}: looking for FAQ section…`, allRows, isProcessing);
+
+        const result = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: extractFaqSection
         });
-        updateState(`Page ${i + 1} of ${urls.length}: captured ${data.faqs.length} FAQs`, allRows, isProcessing);
-      }
-    } catch (e) {
-      // A navigation can turn into a Chrome error page between the tab check
-      // and script injection. Treat this as a per-page failure and continue.
-      pagesFailed++;
-      const message = String(e?.message || 'Unknown error');
-      const friendlyMessage = /Frame with ID 0 is showing error page|Cannot access contents of url|The tab was closed/i.test(message)
-        ? 'Chrome could not load or access this page — skipped'
-        : `Page failed: ${message}`;
-      updateState(`Page ${i + 1} of ${urls.length}: ${friendlyMessage}`, allRows, isProcessing);
-    } finally {
-      if (tab?.id) {
-        try { await chrome.tabs.remove(tab.id); } catch (_) {}
+
+        const data = result?.[0]?.result || { faqs: [], finalUrl: u.href };
+
+        if (!data.faqs.length) {
+          pagesSkipped++;
+          updateState(`Page ${i + 1} of ${urls.length}: no FAQ section — skipped`, allRows, isProcessing);
+        } else {
+          pagesWithFaqs++;
+          let added = 0;
+          data.faqs.forEach(f => {
+            const key = faqKey(f);
+            if (seenFaqKeys.has(key)) { duplicatesSkipped++; return; }
+            seenFaqKeys.add(key);
+            added++;
+            allRows.push({
+              no: allRows.length + 1,
+              url: data.finalUrl || u.href,
+              question: f.question,
+              answer: f.answer,
+              source: f.source
+            });
+          });
+          const dupNote = added < data.faqs.length
+            ? ` (${data.faqs.length - added} duplicate${data.faqs.length - added === 1 ? '' : 's'} skipped)`
+            : '';
+          updateState(`Page ${i + 1} of ${urls.length}: captured ${added} FAQs${dupNote}`, allRows, isProcessing);
+        }
+      } catch (e) {
+        // A navigation can turn into a Chrome error page between the tab check
+        // and script injection. Treat this as a per-page failure and continue.
+        pagesFailed++;
+        const message = String(e?.message || 'Unknown error');
+        const friendlyMessage = /Frame with ID 0 is showing error page|Cannot access contents of url|The tab was closed/i.test(message)
+          ? 'Chrome could not load or access this page — skipped'
+          : `Page failed: ${message}`;
+        updateState(`Page ${i + 1} of ${urls.length}: ${friendlyMessage}`, allRows, isProcessing);
+      } finally {
+        if (tab?.id) {
+          try { await chrome.tabs.remove(tab.id); } catch (_) {}
+        }
       }
     }
+  } finally {
+    isProcessing = false;
+    cancelRequested = false;
+    stopHeartbeat();
+    const extra = [
+      pagesSkipped ? `${pagesSkipped} skipped (no FAQ section)` : '',
+      pagesFailed ? `${pagesFailed} failed to load` : '',
+      duplicatesSkipped ? `${duplicatesSkipped} duplicate FAQ${duplicatesSkipped === 1 ? '' : 's'} skipped` : ''
+    ].filter(Boolean).join(' · ');
+    updateState(
+      cancelled
+        ? `Cancelled after ${pagesVisited} of ${urls.length} pages · ${allRows.length} FAQs captured${extra ? ' · ' + extra : ''}`
+        : `Done! ${pagesWithFaqs} of ${urls.length} pages had FAQs · ${allRows.length} FAQs captured${extra ? ' · ' + extra : ''}`,
+      allRows,
+      isProcessing
+    );
   }
-
-  isProcessing = false;
-  const extra = [
-    pagesSkipped ? `${pagesSkipped} skipped (no FAQ section)` : '',
-    pagesFailed ? `${pagesFailed} failed to load` : ''
-  ].filter(Boolean).join(' · ');
-  updateState(
-    `Done! ${pagesWithFaqs} of ${urls.length} pages had FAQs · ${allRows.length} FAQs captured${extra ? ' · ' + extra : ''}`,
-    allRows,
-    isProcessing
-  );
 }
 
 function updateState(statusText, rows, processing) {
-  chrome.storage.local.set({ statusText, rows, isProcessing: processing });
+  chrome.storage.local.set({
+    statusText,
+    rows,
+    isProcessing: processing,
+    // A fresh heartbeat on every state change; cleared when the crawl ends so
+    // a leftover `isProcessing` with no heartbeat is recognisably stale.
+    processingHeartbeatAt: processing ? Date.now() : null,
+    ...(processing ? {} : { cancelRequested: false })
+  });
 }
 
 // Discover same-origin page URLs from robots.txt and XML sitemaps.
@@ -278,10 +346,16 @@ async function extractFaqSection() {
 
   // ---- Locate the FAQ section ---------------------------------------------
   function findRoot(all) {
-    if (all.length < 2) return null;
+    if (!all.length) return null;
+
+    // A single FAQ is only accepted with clear section evidence (an exact
+    // "FAQs"-style heading, or an explicitly named FAQ container) and only
+    // inside a reasonably tight section, so lone accordion buttons elsewhere
+    // on the page are still ignored.
+    const SINGLE_FAQ_MAX_SECTION_ELEMENTS = 250;
 
     // (a) via a real "FAQs" heading / badge, then climb to the smallest
-    //     ancestor that holds 2+ triggers. Pick the tightest candidate.
+    //     ancestor that holds the trigger(s). Pick the tightest candidate.
     let best = null;
     const labels = [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading"],span,p,div')]
       .filter(el => !el.closest(LABEL_EXCLUDED) && LABEL_RE.test(ownText(el)));
@@ -289,11 +363,26 @@ async function extractFaqSection() {
     for (const label of labels) {
       let node = label.parentElement;
       while (node && node !== document.body && node !== document.documentElement) {
-        const n = countIn(node, all);
+        const inside = all.filter(t => node.contains(t.el));
+        const n = inside.length;
         if (n >= 2 && n <= 40) {
           const size = node.querySelectorAll('*').length;
           if (!best || size < best.size) best = { root: node, size, how: 'FAQ heading' };
           break;
+        }
+        if (n === 1) {
+          // The heading must come before the question, and the section must
+          // be tight — otherwise this is just a page-wide ancestor that
+          // happens to contain both.
+          const size = node.querySelectorAll('*').length;
+          const headingFirst = Boolean(
+            label.compareDocumentPosition(inside[0].el) & Node.DOCUMENT_POSITION_FOLLOWING
+          );
+          if (headingFirst && size <= SINGLE_FAQ_MAX_SECTION_ELEMENTS) {
+            if (!best || size < best.size) best = { root: node, size, how: 'FAQ heading' };
+            break;
+          }
+          if (size > SINGLE_FAQ_MAX_SECTION_ELEMENTS) break;
         }
         // If this ancestor contains an implausibly large number of triggers,
         // keep climbing only when needed rather than accepting a page-wide root.
@@ -305,13 +394,19 @@ async function extractFaqSection() {
     // (b) explicit faq id / class / aria-label
     // Named-container fallback is deliberately strict: generic wrappers on
     // blog listing pages sometimes contain "faq" in a theme class name.
-    // Require at least two genuine accordion toggles inside the candidate.
+    // Require genuine accordion toggles inside the candidate — at least two,
+    // or a single one inside a tight, explicitly named container.
     const named = [...document.querySelectorAll(
       '[id~="faq" i], [id^="faq-" i], [id*="-faq-" i], [class~="faq" i], [class*="faq-accordion" i], [class*="faq_section" i], [aria-label*="frequently asked" i]'
     )]
-      .filter(el => !el.closest(EXCLUDED) &&
-        el.querySelectorAll(REAL_TOGGLE).length >= 2 &&
-        countIn(el, all) >= 2)
+      .filter(el => {
+        if (el.closest(EXCLUDED)) return false;
+        const toggles = el.querySelectorAll(REAL_TOGGLE).length;
+        const n = countIn(el, all);
+        if (n >= 2) return toggles >= 2;
+        return n === 1 && toggles >= 1 &&
+          el.querySelectorAll('*').length <= SINGLE_FAQ_MAX_SECTION_ELEMENTS;
+      })
       .sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length);
     if (named.length) return { root: named[0], size: 0, how: 'FAQ container with accordion controls' };
 

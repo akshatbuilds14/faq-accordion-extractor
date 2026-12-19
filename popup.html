@@ -6,7 +6,7 @@
 <label class="option"><input type="checkbox" id="crawlSitemaps" checked> <span><strong>Auto-discover pages using XML sitemaps</strong><small>Starts with the first URL and visits same-domain pages found in its sitemap.</small></span></label>
 <label class="limit">Maximum pages <select id="maxPages"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option></select></label>
 <textarea id="urls" placeholder="https://example.com/page-1&#10;https://example.com/page-2"></textarea>
-<div class="actions"><button id="extract">Extract FAQs</button><button id="clear" class="secondary">Clear</button></div>
+<div class="actions"><button id="extract">Extract FAQs</button><button id="cancel" class="secondary" hidden>Cancel</button><button id="clear" class="secondary">Clear</button></div>
 <div id="status" role="status">Ready</div><div id="results"></div>
 <button id="download" class="download" disabled>Download CSV</button>
 <p class="footnote">Pages are processed sequentially. Keep Chrome open until extraction finishes.</p>
