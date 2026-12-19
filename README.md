@@ -31,7 +31,7 @@ A Chrome extension that discovers and extracts FAQ questions and answers from we
 
 ## Version
 
-**3.6.3**
+**3.6.4**
 
 ## Technologies
 

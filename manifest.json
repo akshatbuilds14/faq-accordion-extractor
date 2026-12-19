@@ -1,8 +1,14 @@
 {
   "manifest_version": 3,
   "name": "FAQ Accordion Extractor",
-  "version": "3.6.3",
+  "version": "3.6.4",
   "description": "Discover pages through XML sitemaps, extract FAQ accordions, and export results as CSV.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": [
     "tabs",
     "scripting",
@@ -16,6 +22,12 @@
     "service_worker": "background.js"
   },
   "action": {
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    },
     "default_title": "FAQ Accordion Extractor",
     "default_popup": "popup.html"
   }
